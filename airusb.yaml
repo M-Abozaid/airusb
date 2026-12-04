@@ -1,0 +1,158 @@
+# AirUSB — share one USB printer/scanner over Wi-Fi with USB/IP.
+# Target: generic ESP32-S3 dev board with octal PSRAM (e.g. ESP32-S3-DevKitC-1
+# N16R8) and a USB-A socket wired to GPIO19 (D-) / GPIO20 (D+). See README.md.
+
+substitutions:
+  # GPIO that enables 5 V on the USB-A socket (EN pin of a load switch such as
+  # SY6280 / TPS2051). OPTIONAL: if your socket's VBUS is wired straight to 5 V,
+  # leave this as is or point it at any unused pin. With a switch, the firmware
+  # can power-cycle ("replug") a device that got stuck after a dropped session.
+  vbus_gpio: "4"
+
+esphome:
+  name: airusb
+  friendly_name: "AirUSB"
+  name_add_mac_suffix: true   # e.g. airusb-a1b2c3.local
+  platformio_options:
+    build_flags:
+      - -DCONFIG_USB_HOST_CONTROL_TRANSFER_MAX_SIZE=4096
+      - -DCONFIG_USB_HOST_HW_BUFFER_BIAS_BALANCED=1
+
+esp32:
+  variant: esp32s3
+  flash_size: 16MB   # N16R8. For an N8R8 board use 8MB.
+  framework:
+    type: esp-idf
+    sdkconfig_options:
+      # USB Host configuration
+      CONFIG_USB_HOST_CONTROL_TRANSFER_MAX_SIZE: "4096"
+      CONFIG_USB_HOST_HW_BUFFER_BIAS_BALANCED: y
+      CONFIG_USB_HOST_ENABLE_ENUM_FILTER_CALLBACK: y
+      CONFIG_ESP_TASK_WDT_TIMEOUT_S: "30"
+
+      # PSRAM: 8MB octal-SPI PSRAM (the "R8" in N16R8). Required: without PSRAM
+      # the large USB OUT buffers fail to allocate, print data gets dropped and
+      # the printer produces garbage.
+      CONFIG_SPIRAM: y
+      CONFIG_SPIRAM_MODE_OCT: y
+      CONFIG_SPIRAM_SPEED_80M: y
+      # Auto-route large mallocs to PSRAM, keep small + DMA on internal SRAM
+      CONFIG_SPIRAM_USE_MALLOC: y
+      # Allocations > 4KB go to PSRAM. USB DMA uses MALLOC_CAP_DMA (stays internal).
+      CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL: "4096"
+      # Reserve 32KB of internal RAM for DMA even when PSRAM is available
+      CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL: "32768"
+      # lwIP pbufs and the WiFi driver's non-DMA structures go to PSRAM first.
+      # Without this, every TCP send() of a scan chunk is copied into internal
+      # pbufs and free internal RAM drops to a few KB during scans.
+      CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP: y
+
+      # ── HIGH-THROUGHPUT WiFi/TCP TUNING ──────────────────────────────
+      # Based on Espressif's official wifi/iperf example sdkconfig.
+      # Default ESPHome settings cap TCP at ~500 KB/s. These settings
+      # target 1-2 MB/s by moving critical WiFi/lwIP code to IRAM,
+      # increasing buffer depths, and enabling compiler optimization.
+
+      # Compiler: -O2 instead of -Og (default). Measurably faster TCP path.
+      CONFIG_COMPILER_OPTIMIZATION_PERF: y
+
+      # Flash: QIO mode + 80MHz — requires a serial flash to update the bootloader.
+      CONFIG_ESPTOOLPY_FLASHMODE_QIO: y
+      CONFIG_ESPTOOLPY_FLASHFREQ_80M: y
+
+      # WiFi IRAM: move WiFi TX/RX hot-path code to IRAM (~10KB cost).
+      # Eliminates flash cache misses during packet processing.
+      CONFIG_ESP_WIFI_IRAM_OPT: y
+      CONFIG_ESP_WIFI_RX_IRAM_OPT: y
+
+      # lwIP IRAM: move TCP/IP stack hot functions to IRAM (~5KB cost).
+      # (CONFIG_LWIP_EXTRA_IRAM_OPTIMIZATION would overflow IRAM — leave it off.)
+      CONFIG_LWIP_IRAM_OPTIMIZATION: y
+
+      # WiFi buffers: balanced for USB coexistence.
+      # More aggressive settings (32/64/64) consume ~160KB of DMA-capable
+      # memory, leaving only ~20KB for USB — causing random crashes.
+      CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM: "10"
+      CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM: "16"
+      CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER_NUM: "16"
+      CONFIG_ESP_WIFI_TX_BUFFER_TYPE: "0"
+      CONFIG_ESP_WIFI_AMPDU_TX_ENABLED: y
+      CONFIG_ESP_WIFI_AMPDU_RX_ENABLED: y
+
+      # lwIP TCP tuning: 16KB window matches the WiFi RX buffer capacity
+      # (10 static + 16 dynamic = 26 buffers × 1.5KB ≈ 39KB). Larger windows
+      # cause WiFi frame drops → TCP retransmissions → 200-1000ms gaps.
+      # Measured: 16384 = fast printing, 32768+ = slow.
+      CONFIG_LWIP_TCP_SND_BUF_DEFAULT: "16384"
+      CONFIG_LWIP_TCP_WND_DEFAULT: "16384"
+      CONFIG_LWIP_TCP_RECVMBOX_SIZE: "32"
+      CONFIG_LWIP_UDP_RECVMBOX_SIZE: "32"
+      CONFIG_LWIP_TCPIP_RECVMBOX_SIZE: "32"
+
+logger:
+  # UART0 = the "COM"/"UART" USB port of a DevKitC (on-board USB-UART bridge).
+  # The native USB port (USB_SERIAL_JTAG) cannot be used for logs: USB Host
+  # takes over the native USB PHY (GPIO19/20).
+  baud_rate: 115200
+  hardware_uart: UART0
+  level: DEBUG
+  logs:
+    # INFO, not DEBUG: per-URB debug lines (hundreds/s on a flash drive) overflow
+    # the 115200-baud log path, the logger blocks the main loop for >30 s and the
+    # task watchdog resets the unit.
+    usbip: INFO
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+external_components:
+  - source:
+      type: local
+      path: ./components
+    components: [usbip]
+
+web_server:
+  port: 80
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+
+# mDNS advertisement — lets clients discover the server on the LAN without
+# typing an IP. Browse for _usbip._tcp on port 3240.
+mdns:
+  services:
+    - service: _usbip
+      protocol: _tcp
+      port: 3240
+      txt:
+        model: "AirUSB"
+
+# USB/IP server — starts once Wi-Fi is connected
+usbip:
+  port: 3240
+  vbus_pin: ${vbus_gpio}
+
+sensor:
+  - platform: uptime
+    name: "Uptime"
+    update_interval: 60s
+    entity_category: "diagnostic"
+  - platform: wifi_signal
+    name: "Wi-Fi Signal"
+    update_interval: 60s
+    entity_category: "diagnostic"
+
+switch:
+  - platform: restart
+    name: "Restart Device"
+    entity_category: "diagnostic"
+  # USB-A VBUS enable. Drives the load switch EN pin high at boot so the port
+  # has power; the usbip component pulses it to replug a stuck device.
+  - platform: gpio
+    pin: ${vbus_gpio}
+    id: usb_a_vbus
+    name: "USB-A Port Power"
+    restore_mode: ALWAYS_ON
+    entity_category: "diagnostic"

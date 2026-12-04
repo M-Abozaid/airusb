@@ -1,0 +1,14 @@
+# AirUSB for the ESP32-S3 Super Mini (ESP32-S3FH4R2: 4 MB flash, 2 MB QUAD PSRAM).
+# Same firmware as airusb.yaml; only flash size and PSRAM mode differ.
+# The Super Mini has ONE USB-C port and it is the native USB used as the USB host:
+# flash it first over that port, then plug the device in through a USB-C OTG adapter.
+# Serial logs are not available while USB host runs; use the web page or `esphome logs` over Wi-Fi.
+packages:
+  base: !include airusb.yaml
+
+esp32:
+  flash_size: 4MB
+  framework:
+    sdkconfig_options:
+      CONFIG_SPIRAM_MODE_OCT: n
+      CONFIG_SPIRAM_MODE_QUAD: y
