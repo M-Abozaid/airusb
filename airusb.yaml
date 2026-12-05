@@ -133,6 +133,7 @@ mdns:
 usbip:
   port: 3240
   vbus_pin: ${vbus_gpio}
+  # usb_audio: true   # experimental: USB DACs / headsets (see README)
 
 sensor:
   - platform: uptime

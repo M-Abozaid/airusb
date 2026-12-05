@@ -88,6 +88,27 @@ sudo usbip detach -p 0
 The `usbip` tool is in `linux-tools` / `usbip` / `usbip-utils`, depending on
 your distribution.
 
+## USB audio (experimental)
+
+USB DACs and USB headsets/speakers work too (isochronous transfers). Turn it on
+in `airusb.yaml`:
+
+```yaml
+usbip:
+  usb_audio: true
+```
+
+This gives the USB controller's periodic FIFO room for audio packets (up to
+384 bytes, i.e. 48 kHz stereo 24-bit). It's off by default, so printers and
+scanners keep the stock FIFO split.
+
+- Tested: playback through a USB DAC from Linux (PipeWire), no PC-side
+  changes needed. The firmware keeps about 40 ms of audio queued to ride out
+  Wi-Fi hiccups.
+- Not tested yet: microphones (audio in), Windows (usbip-win2).
+- A Wi-Fi stall longer than about 40 ms can still cause a short dropout.
+- Audio is sensitive to Wi-Fi quality: a good 2.4 GHz signal helps.
+
 ## Limitations
 
 - **One device, one PC at a time.** There's a single USB port and no hub

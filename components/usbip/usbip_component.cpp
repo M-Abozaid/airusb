@@ -3,6 +3,7 @@
 #include "esphome/core/hal.h"
 
 #include <cstring>
+#include <algorithm>
 #include <sys/socket.h>
 #include <sys/select.h>
 #include <netinet/in.h>
@@ -20,6 +21,7 @@
 #include "esp_intr_alloc.h"
 #include "esp_task_wdt.h"
 #include "esp_system.h"
+#include "soc/soc.h"
 #include "esp_wifi.h"
 #include "esp_netif.h"
 #include "esp_heap_caps.h"
@@ -564,6 +566,93 @@ static SemaphoreHandle_t s_pending_in_mutex     = nullptr;
 
 static constexpr int    kUrbResponseQueueDepth  = 32;
 static QueueHandle_t    s_urb_response_queue    = nullptr;
+
+// ── Isochronous (audio) pipeline ────────────────────────────────────────────
+// USB audio streams a small packet every 1 ms frame. Linux keeps several iso
+// URBs in flight (each a handful of packets); every one is submitted to the
+// host library asynchronously and answered from the TCP task when it finishes.
+// USB/IP iso format: CMD_SUBMIT carries number_of_packets, OUT data, then one
+// 16-byte descriptor per packet (offset, length, actual_length, status). The
+// RET_SUBMIT must echo number_of_packets, send IN data packed back to back
+// (only the actual bytes), then the descriptors; actual_length must equal the
+// sum of the per-packet actual lengths or Linux drops the connection.
+struct IsoMeta {
+  uint32_t seqnum;
+  uint32_t gen;            // session generation at submit time
+  uint16_t n;
+  uint8_t  dir_in;
+  uint8_t  slot;           // inflight counter slot
+  bool     unlinked;       // PC cancelled it: send no RET_SUBMIT
+  bool     acked;          // RET_SUBMIT already sent early (playback jitter buffer)
+  uint32_t off[64];        // packet offsets as the PC sent them
+  uint32_t len[64];        // packet lengths as the PC sent them
+};
+static uint32_t          g_fifo_info      = 0;   // depth<<16 | custom-applied flag
+// In-flight iso URBs (TCP task only), so an UNLINK can find them.
+static constexpr int     kIsoLiveMax      = 96;
+static struct IsoMeta   *s_iso_live[kIsoLiveMax] = {};
+// Playback jitter buffer. Linux keeps only ~2 iso URBs in flight and sends the
+// next one when one completes, so every Wi-Fi round trip left a gap in the
+// audio (crackles, slow playback). Instead the board confirms OUT URBs early
+// while it holds less than ~kIsoLeadMs of audio queued on the USB pipe; the
+// rest are confirmed as the DAC plays them. Linux then sees completions at the
+// real playback rate while the board always has audio queued ahead.
+static constexpr int     kIsoLeadMs       = 40;    // must stay below the PC sound server's fill level (PipeWire headroom)
+static int16_t           s_iso_ahead_ms[32] = {};          // early-confirmed audio still queued
+static struct IsoMeta   *s_iso_deferred[32][32] = {};      // submitted, not yet confirmed (FIFO)
+static uint8_t           s_iso_def_n[32] = {};
+static uint8_t           s_iso_last_slot = 0;
+static uint32_t          s_iso_underruns = 0;   // playback pipe ran empty mid-stream
+// The lead must grow slowly. Confirming 100 ms of audio instantly made the PC's
+// sound server see the device clock jump ahead and restart the stream over
+// and over. Start at 20 ms, then add 1 ms per 8 ms played (~12% fast) up to the
+// full lead, which the server's rate matching absorbs.
+static int16_t           s_iso_lead_target[32] = {};
+static uint16_t          s_iso_played_ms[32] = {};
+static constexpr int     kIsoMaxPackets   = 64;   // hcd_dwc XFER_LIST_LEN_ISOC
+static constexpr int     kIsoFreeMax      = 40;
+static QueueHandle_t     s_iso_done_queue = nullptr;
+static usb_transfer_t   *s_iso_free[kIsoFreeMax];
+static int               s_iso_free_n     = 0;
+static volatile uint32_t s_iso_gen        = 0;
+static volatile int16_t  s_iso_inflight[32] = {};
+static uint32_t          s_iso_stat_urbs = 0, s_iso_stat_err = 0, s_iso_stat_last_ms = 0;
+
+static inline uint8_t iso_slot(uint8_t ep_addr) { return (ep_addr & 0x0F) | ((ep_addr & 0x80) ? 16 : 0); }
+
+// Runs in the USB host client task: hand the transfer to the TCP task, nothing else.
+static void iso_transfer_cb(usb_transfer_t *t) {
+  if (!s_iso_done_queue || xQueueSend(s_iso_done_queue, &t, 0) != pdTRUE) {
+    // Queue full (should not happen: depth > max in flight). Leak-free fallback.
+    IsoMeta *m = (IsoMeta *)t->context;
+    if (m) { s_iso_inflight[m->slot]--; free(m); }
+    usb_host_transfer_free(t);
+  }
+}
+
+static usb_transfer_t *iso_acquire(size_t bytes, int n) {
+  for (int i = 0; i < s_iso_free_n; i++) {
+    usb_transfer_t *t = s_iso_free[i];
+    if (t->num_isoc_packets == n && t->data_buffer_size >= bytes) {
+      s_iso_free[i] = s_iso_free[--s_iso_free_n];
+      return t;
+    }
+  }
+  usb_transfer_t *t = nullptr;
+  // Round up so the same transfer can be reused when packet sizes vary (44.1 kHz).
+  size_t cap = (bytes + 511) & ~(size_t)511;
+  if (usb_host_transfer_alloc(cap, n, &t) != ESP_OK) return nullptr;
+  return t;
+}
+
+static void iso_release(usb_transfer_t *t) {
+  if (s_iso_free_n < kIsoFreeMax) s_iso_free[s_iso_free_n++] = t;
+  else usb_host_transfer_free(t);
+}
+
+static void iso_free_all() {
+  while (s_iso_free_n > 0) usb_host_transfer_free(s_iso_free[--s_iso_free_n]);
+}
 
 // Timing diagnostics: measure gap between OUT completion and Windows IN request
 static volatile uint32_t s_last_out_ms = 0;  // millis() when last ep=0x02 OUT succeeded
@@ -1311,13 +1400,31 @@ void USBIPComponent::usb_host_init_() {
 void USBIPComponent::usb_hw_install_() {
   if (this->usb_host_initialized_) return;
 
+  // FIFO split. The controller has a small shared FIFO (GHWCFG3.dfifodepth
+  // 4-byte lines, ~200 on the S3). The default "balanced" split gives periodic
+  // OUT only 128 B: too small for USB audio (a 48-96 kHz DAC uses 192-384 B
+  // packets). Give periodic TX 384 B, non-periodic TX 128 B (2 bulk packets)
+  // and the rest to RX.
+  // GHWCFG3 reads 0 until the USB peripheral is clocked (inside usb_host_install),
+  // so use the S3's documented value: 200 lines (GHWCFG3 = 0x00C804B5 on the bench).
+  // Only applied when usb_audio is enabled in the YAML; otherwise the IDF
+  // default split is kept, so printers and scanners behave exactly as before.
+  const uint32_t fifo_depth = 200;
+  uint32_t ptx = 0, nptx = 0, rx = 0;   // all zero = Kconfig default split
+  if (this->usb_audio_) {
+    ptx = 96; nptx = 32; rx = fifo_depth - ptx - nptx;
+    g_fifo_info = (fifo_depth << 16) | 1;
+    ESP_LOGI(TAG, "USB FIFO (usb_audio): depth=%lu lines -> rx=%lu nptx=%lu ptx=%lu",
+             (unsigned long)fifo_depth, (unsigned long)rx, (unsigned long)nptx, (unsigned long)ptx);
+  }
+
   // Install USB Host library
   usb_host_config_t host_config = {
       .skip_phy_setup = false,
       .root_port_unpowered = true,  // Start unpowered, power on after client is registered
       .intr_flags = ESP_INTR_FLAG_LOWMED,
       .enum_filter_cb = enum_filter_callback,  // Required when ENABLE_ENUM_FILTER_CALLBACK is set
-      .fifo_settings_custom = {0, 0, 0},       // Use Kconfig defaults
+      .fifo_settings_custom = {nptx, ptx, rx},
       .peripheral_map = 0,                     // Use default peripheral
   };
 
@@ -1686,6 +1793,7 @@ void USBIPComponent::loop() {
                  (int)rssi, tcp_status, daemon_status, bout_status,
                  (unsigned)stk_tcp, (unsigned)stk_daemon, (unsigned)stk_bout, (unsigned)stk_httpd);
       } else {
+        ESP_LOGI(TAG, "[HEALTH] last reset reason=%d (4=panic 5=int_wdt 6=task_wdt 7=wdt 9=brownout) usb fifo rx=%lu", (int)esp_reset_reason(), (unsigned long)REG_READ(0x60080024));
         ESP_LOGI(TAG, "[HEALTH] RSSI=%ddBm tasks: tcp=%s daemon=%s bout=%s stk: tcp=%u daemon=%u bout=%u httpd=%u",
                  (int)rssi, tcp_status, daemon_status, bout_status,
                  (unsigned)stk_tcp, (unsigned)stk_daemon, (unsigned)stk_bout, (unsigned)stk_httpd);
@@ -1728,6 +1836,7 @@ void USBIPComponent::on_device_connected(uint8_t dev_addr) {
 
 void USBIPComponent::on_device_disconnected(uint8_t dev_addr) {
   ESP_LOGI(TAG, "USB device disconnected");
+  iso_free_all();   // idle audio transfers; in-flight ones come back via the queue
 
   // Flush pipeline queue before closing device to avoid use-after-free
   if (s_bulk_out_queue) {
@@ -1743,7 +1852,7 @@ void USBIPComponent::on_device_disconnected(uint8_t dev_addr) {
     // can call safe_ep_halt on pipes that are about to become INVALID.
     g_usb_pipes_active = false;
     // Release all claimed interfaces
-    for (uint8_t i = 0; i < this->usb_device_.num_interfaces && i < 4; i++) {
+    for (uint8_t i = 0; i < this->usb_device_.num_interfaces && i < 8; i++) {
       uint8_t iface_num = this->usb_device_.interfaces[i].interface_number;
       usb_host_interface_release(usb_client_hdl, usb_device_hdl, iface_num);
     }
@@ -1869,14 +1978,20 @@ bool USBIPComponent::enumerate_device_(uint8_t dev_addr) {
   size_t offset = config_desc->bLength;
   uint8_t interface_idx = 0;
   uint8_t endpoint_idx = 0;
+  uint8_t cur_iface = 0xFF, cur_alt = 0;
 
-  while (offset < total_length && interface_idx < 4 && endpoint_idx < 16) {
+  while (offset < total_length && endpoint_idx < 16) {
     uint8_t desc_len = desc_ptr[offset];
     uint8_t desc_type = desc_ptr[offset + 1];
 
     if (desc_len < 2) break;
 
     if (desc_type == USB_DESC_INTERFACE && desc_len >= 9) {
+      cur_iface = desc_ptr[offset + 2];
+      cur_alt = desc_ptr[offset + 3];
+      // Alternate settings (audio streaming, some scanners) repeat the same
+      // interface number; keep one entry per interface (alt 0) for claiming.
+      if (cur_alt != 0 || interface_idx >= 8) { offset += desc_len; continue; }
       this->usb_device_.interfaces[interface_idx].interface_number = desc_ptr[offset + 2];
       this->usb_device_.interfaces[interface_idx].interface_class = desc_ptr[offset + 5];
       this->usb_device_.interfaces[interface_idx].interface_subclass = desc_ptr[offset + 6];
@@ -1895,6 +2010,8 @@ bool USBIPComponent::enumerate_device_(uint8_t dev_addr) {
       this->usb_device_.endpoints[endpoint_idx].max_packet_size =
           desc_ptr[offset + 4] | (desc_ptr[offset + 5] << 8);
       this->usb_device_.endpoints[endpoint_idx].interval = desc_ptr[offset + 6];
+      this->usb_device_.endpoints[endpoint_idx].iface = cur_iface;
+      this->usb_device_.endpoints[endpoint_idx].alt = cur_alt;
 
       ESP_LOGD(TAG, "  Endpoint %02X: Attr=%02X MaxPacket=%d",
                this->usb_device_.endpoints[endpoint_idx].address,
@@ -1994,7 +2111,7 @@ bool USBIPComponent::enumerate_device_(uint8_t dev_addr) {
   // Even if the library doesn't track the active config, claiming might still work
   ESP_LOGD(TAG, "Claiming %d interfaces...", interface_idx);
   bool any_claimed = false;
-  for (uint8_t i = 0; i < interface_idx && i < 4; i++) {
+  for (uint8_t i = 0; i < interface_idx && i < 8; i++) {
     uint8_t iface_num = this->usb_device_.interfaces[i].interface_number;
     err = usb_host_interface_claim(usb_client_hdl, usb_device_hdl, iface_num, 0);
     if (err == ESP_OK) {
@@ -2295,7 +2412,7 @@ void USBIPComponent::send_devlist_response_() {
     }
 
     // Send interface info for each interface
-    for (uint8_t i = 0; i < this->usb_device_.num_interfaces && i < 4; i++) {
+    for (uint8_t i = 0; i < this->usb_device_.num_interfaces && i < 8; i++) {
       USBIPInterfaceInfo iface_info;
       iface_info.bInterfaceClass = this->usb_device_.interfaces[i].interface_class;
       iface_info.bInterfaceSubClass = this->usb_device_.interfaces[i].interface_subclass;
@@ -2435,6 +2552,7 @@ bool USBIPComponent::handle_urb_() {
   uint32_t ep = ntohl_(*reinterpret_cast<uint32_t *>(&header[16]));
   uint32_t transfer_flags = ntohl_(*reinterpret_cast<uint32_t *>(&header[20]));
   uint32_t transfer_buffer_length = ntohl_(*reinterpret_cast<uint32_t *>(&header[24]));
+  uint32_t number_of_packets = ntohl_(*reinterpret_cast<uint32_t *>(&header[32]));
   uint8_t *setup = &header[40];
 
   const char *dir_str = direction ? "IN" : "OUT";
@@ -2457,6 +2575,24 @@ bool USBIPComponent::handle_urb_() {
     // The callback will see context=nullptr and just free the transfer. We send
     // the UNLINK response immediately — no need to wait for the callback.
     // Track if we successfully claimed an active transfer for forced cancellation.
+    // Isochronous (audio) URB still in flight? It can't be cancelled on its own
+    // (it finishes within a few ms), so mark it: no RET_SUBMIT will follow, and
+    // answer the UNLINK as "cancelled" right away. Linux treats a RET_SUBMIT
+    // arriving after RET_UNLINK as a protocol error and drops the connection.
+    this->drain_iso_queue_();
+    for (int i = 0; i < kIsoLiveMax; i++) {
+      if (s_iso_live[i] && s_iso_live[i]->seqnum == target_seqnum && !s_iso_live[i]->unlinked && !s_iso_live[i]->acked) {
+        s_iso_live[i]->unlinked = true;
+        USBIPRetUnlink r;
+        memset(&r, 0, sizeof(r));
+        r.command = htonl_(USBIP_RET_UNLINK);
+        r.seqnum = htonl_(seqnum);
+        r.status = htonl_((uint32_t)-104);   // -ECONNRESET: cancelled
+        this->write_bytes_(reinterpret_cast<uint8_t *>(&r), sizeof(r));
+        return true;
+      }
+    }
+
     uint8_t cancel_ep = 0;
     if (s_pending_in_mutex) xSemaphoreTake(s_pending_in_mutex, portMAX_DELAY);
     for (int i = 0; i < kPendingInTableSize; i++) {
@@ -2535,6 +2671,11 @@ bool USBIPComponent::handle_urb_() {
 
   (void)devid;
   (void)transfer_flags;
+
+  // Isochronous (audio/video): number_of_packets is set; bulk/interrupt send 0 or 0xFFFFFFFF.
+  if (ep != 0 && number_of_packets != 0 && number_of_packets != 0xFFFFFFFFu) {
+    return this->handle_iso_transfer_(seqnum, ep, direction, transfer_buffer_length, number_of_packets);
+  }
 
   // ── LOOPBACK TEST MODE ──────────────────────────────────────────────────
   // ep=0x3F is a reserved/non-existent USB endpoint used by the throughput
@@ -2708,7 +2849,25 @@ bool USBIPComponent::handle_control_transfer_(uint32_t seqnum, const uint8_t *se
     uint8_t alt_setting = wValue & 0xFF;
     uint8_t iface_num = wIndex & 0xFF;
     ESP_LOGI(TAG, "SET_INTERFACE(%d, %d) - forwarding to device", iface_num, alt_setting);
-    
+
+    // Audio streaming: the endpoints only exist in the non-zero alt setting, so
+    // the host library must claim that alt to open pipes for them. Release the
+    // old alt (after stopping its in-flight transfers), switch the device, claim.
+    bool is_audio = false;
+    for (uint8_t i = 0; i < this->usb_device_.num_interfaces && i < 8; i++)
+      if (this->usb_device_.interfaces[i].interface_number == iface_num &&
+          this->usb_device_.interfaces[i].interface_class == 0x01) is_audio = true;
+    if (is_audio && usb_device_hdl) {
+      this->iso_stop_interface_(iface_num);
+      esp_err_t rel = usb_host_interface_release(usb_client_hdl, usb_device_hdl, iface_num);
+      bool sent = send_set_interface(iface_num, alt_setting);
+      esp_err_t cl = usb_host_interface_claim(usb_client_hdl, usb_device_hdl, iface_num, alt_setting);
+      ESP_LOGI(TAG, "[AUDIO] interface %d -> alt %d (release=%s set=%s claim=%s)", iface_num, alt_setting,
+               esp_err_to_name(rel), sent ? "ok" : "fail", esp_err_to_name(cl));
+      this->send_urb_response_(seqnum, (sent || cl == ESP_OK) ? 0 : -32, nullptr, 0);
+      return true;
+    }
+
     bool fwd_ok = send_set_interface(iface_num, alt_setting);
     if (!fwd_ok) {
       // Device STALL'd or failed — fall back to release/re-claim
@@ -2829,7 +2988,7 @@ bool USBIPComponent::handle_control_transfer_(uint32_t seqnum, const uint8_t *se
             vTaskDelay(pdMS_TO_TICKS(50));
 
             // Re-claim all interfaces
-            for (uint8_t i = 0; i < this->usb_device_.num_interfaces && i < 4; i++) {
+            for (uint8_t i = 0; i < this->usb_device_.num_interfaces && i < 8; i++) {
               uint8_t iface_num = this->usb_device_.interfaces[i].interface_number;
               // First try to release (ignore errors)
               usb_host_interface_release(usb_client_hdl, usb_device_hdl, iface_num);
@@ -3576,6 +3735,7 @@ void USBIPComponent::send_urb_response_(uint32_t seqnum, int32_t status,
 // Drain the async URB response queue and send any completed Bulk IN responses
 // to Windows. Runs in TCP task context (large stack) — safe for logging and sends.
 void USBIPComponent::drain_urb_response_queue_() {
+  this->drain_iso_queue_();
   if (!s_urb_response_queue) return;
   UrbResponse resp;
   while (xQueueReceive(s_urb_response_queue, &resp, 0) == pdTRUE) {
@@ -3640,6 +3800,7 @@ void USBIPComponent::disconnect_client_() {
     this->client_fd_ = -1;
   }
   this->client_state_ = CLIENT_STATE_IDLE;
+  s_iso_gen++;   // audio URBs still in flight belong to the old session: drop their replies
 
   // Clear job state immediately so bulk_out_task stops logging progress
   // for the just-closed session. Must happen BEFORE the queue drain wait,
@@ -3842,6 +4003,261 @@ uint16_t USBIPComponent::ntohs_(uint16_t value) {
 
 uint32_t USBIPComponent::ntohl_(uint32_t value) {
   return htonl_(value);
+}
+
+
+
+// ── Isochronous (audio) transfers ───────────────────────────────────────────
+bool USBIPComponent::handle_iso_transfer_(uint32_t seqnum, uint32_t ep, uint32_t direction,
+                                          uint32_t length, uint32_t num_packets) {
+  if (num_packets > kIsoMaxPackets || length > 65536) {
+    ESP_LOGW(TAG, "[AUDIO] iso URB too large (%lu packets, %lu bytes) - disconnecting",
+             (unsigned long)num_packets, (unsigned long)length);
+    this->disconnect_client_();
+    return false;
+  }
+  if (!s_iso_done_queue) s_iso_done_queue = xQueueCreate(96, sizeof(usb_transfer_t *));
+
+  const bool dir_in = direction != 0;
+  const uint8_t ep_addr = (ep & 0x0F) | (dir_in ? 0x80 : 0x00);
+
+  // OUT payload, then the packet descriptors
+  uint8_t *out = nullptr;
+  if (!dir_in && length > 0) {
+    out = (uint8_t *)heap_caps_malloc(length, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!out) out = (uint8_t *)malloc(length);
+    if (!out || !this->read_bytes_(out, length, 5000)) { free(out); return false; }
+  }
+  IsoMeta *m = (IsoMeta *)heap_caps_malloc(sizeof(IsoMeta), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (!m) m = (IsoMeta *)malloc(sizeof(IsoMeta));
+  uint8_t desc[16];
+  for (uint32_t i = 0; i < num_packets; i++) {
+    if (!this->read_bytes_(desc, 16, 5000)) { free(out); free(m); return false; }
+    if (m) {
+      m->off[i] = ntohl_(*reinterpret_cast<uint32_t *>(&desc[0]));
+      m->len[i] = ntohl_(*reinterpret_cast<uint32_t *>(&desc[4]));
+    }
+  }
+  if (!m) { free(out); this->disconnect_client_(); return false; }
+  m->seqnum = seqnum; m->gen = s_iso_gen; m->n = num_packets; m->dir_in = dir_in; m->slot = iso_slot(ep_addr);
+  m->unlinked = false;
+  m->acked = false;
+
+  // Endpoint max packet size (IN packets must be requested in whole MPS units)
+  uint16_t mps = 0;
+  for (uint8_t k = 0; k < this->usb_device_.num_endpoints; k++)
+    if (this->usb_device_.endpoints[k].address == ep_addr && (this->usb_device_.endpoints[k].attributes & 0x03) == 0x01)
+      mps = std::max<uint16_t>(mps, this->usb_device_.endpoints[k].max_packet_size & 0x7FF);
+
+  size_t total = 0;
+  for (uint32_t i = 0; i < num_packets; i++) {
+    uint32_t want = m->len[i];
+    if (dir_in && mps) want = ((want + mps - 1) / mps) * mps;
+    total += want;
+  }
+
+  usb_transfer_t *t = nullptr;
+  bool ready = this->usb_device_.connected && usb_device_hdl && g_usb_pipes_active;
+  if (ready) t = iso_acquire(total ? total : 1, num_packets);
+  if (t) {
+    t->device_handle = usb_device_hdl;
+    t->bEndpointAddress = ep_addr;
+    t->callback = iso_transfer_cb;
+    t->context = m;
+    t->num_bytes = total;
+    t->timeout_ms = 0;
+    size_t pos = 0;
+    for (uint32_t i = 0; i < num_packets; i++) {
+      uint32_t want = m->len[i];
+      if (dir_in && mps) want = ((want + mps - 1) / mps) * mps;
+      t->isoc_packet_desc[i].num_bytes = want;
+      if (!dir_in && want) {
+        if (m->off[i] + want <= length) memcpy(t->data_buffer + pos, out + m->off[i], want);
+        else memset(t->data_buffer + pos, 0, want);
+      }
+      pos += want;
+    }
+    s_iso_inflight[m->slot]++;
+    esp_err_t err = usb_host_transfer_submit(t);
+    if (err == ESP_OK) {
+      for (int i = 0; i < kIsoLiveMax; i++) if (!s_iso_live[i]) { s_iso_live[i] = m; break; }
+      if (!dir_in) {
+        uint8_t sl = m->slot;
+        if (s_iso_inflight[sl] == 1 && s_iso_ahead_ms[sl] <= 0) {   // stream (re)start
+          s_iso_lead_target[sl] = kIsoLeadMs; s_iso_played_ms[sl] = 0;
+        }
+        if (s_iso_ahead_ms[sl] < s_iso_lead_target[sl] && s_iso_def_n[sl] == 0) {
+          this->send_iso_ok_(m);
+        } else if (s_iso_def_n[sl] < 32) {
+          s_iso_deferred[sl][s_iso_def_n[sl]++] = m;
+        }
+      }
+    } else {
+      s_iso_inflight[m->slot]--;
+      ESP_LOGW(TAG, "[AUDIO] iso submit ep 0x%02X failed: %s", ep_addr, esp_err_to_name(err));
+      iso_release(t);
+      t = nullptr;
+    }
+  }
+  free(out);
+
+  if (!t) {
+    // Answer with the packet list anyway: Linux insists number_of_packets matches.
+    s_iso_stat_err++;
+    uint8_t *buf = (uint8_t *)malloc(48 + 16 * num_packets);
+    if (!buf) { free(m); return false; }
+    memset(buf, 0, 48 + 16 * num_packets);
+    auto put = [&](size_t o, uint32_t v) { uint32_t be = htonl_(v); memcpy(buf + o, &be, 4); };
+    put(0, USBIP_RET_SUBMIT); put(4, seqnum);
+    put(20, (uint32_t)(ready ? -18 : -19));   // -EXDEV / -ENODEV
+    put(32, num_packets); put(36, num_packets);
+    for (uint32_t i = 0; i < num_packets; i++) {
+      put(48 + 16 * i, m->off[i]); put(52 + 16 * i, m->len[i]);
+      put(56 + 16 * i, 0); put(60 + 16 * i, (uint32_t)-18);
+    }
+    this->write_bytes_(buf, 48 + 16 * num_packets);
+    free(buf);
+    free(m);
+  }
+  return true;
+}
+
+void USBIPComponent::drain_iso_queue_() {
+  if (!s_iso_done_queue) return;
+  usb_transfer_t *t;
+  while (xQueueReceive(s_iso_done_queue, &t, 0) == pdTRUE) {
+    IsoMeta *m = (IsoMeta *)t->context;
+    if (!m) { iso_release(t); continue; }
+    s_iso_inflight[m->slot]--;
+    for (int i = 0; i < kIsoLiveMax; i++) if (s_iso_live[i] == m) { s_iso_live[i] = nullptr; break; }
+    if (!m->dir_in) {
+      uint8_t sl = m->slot;
+      if (m->acked) s_iso_ahead_ms[sl] -= m->n;
+      s_iso_played_ms[sl] += m->n;
+      while (s_iso_played_ms[sl] >= 8) {
+        s_iso_played_ms[sl] -= 8;
+        if (s_iso_lead_target[sl] < kIsoLeadMs) s_iso_lead_target[sl]++;
+      }
+      if (s_iso_inflight[sl] == 0 && t->status == USB_TRANSFER_STATUS_COMPLETED) s_iso_underruns++;
+      // drop from the deferred FIFO if it finished before being confirmed
+      for (int i = 0; i < s_iso_def_n[sl]; i++) if (s_iso_deferred[sl][i] == m) {
+        memmove(&s_iso_deferred[sl][i], &s_iso_deferred[sl][i + 1], (s_iso_def_n[sl] - i - 1) * sizeof(IsoMeta *));
+        s_iso_def_n[sl]--; break;
+      }
+    }
+    if (m->acked || m->unlinked || m->gen != s_iso_gen || this->client_fd_ < 0) {   // confirmed early / cancelled / old session
+      free(m); iso_release(t); continue;
+    }
+    const uint32_t n = m->n;
+    size_t data_bytes = 0;
+    if (m->dir_in) {
+      for (uint32_t i = 0; i < n; i++)
+        data_bytes += std::min<uint32_t>(t->isoc_packet_desc[i].actual_num_bytes, m->len[i]);
+    }
+    size_t sz = 48 + data_bytes + 16 * n;
+    uint8_t *buf = (uint8_t *)heap_caps_malloc(sz, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!buf) buf = (uint8_t *)malloc(sz);
+    if (!buf) { free(m); iso_release(t); this->disconnect_client_(); return; }
+    memset(buf, 0, 48);
+    auto put = [&](size_t o, uint32_t v) { uint32_t be = htonl_(v); memcpy(buf + o, &be, 4); };
+
+    int32_t status = 0;
+    if (t->status == USB_TRANSFER_STATUS_NO_DEVICE) status = -19;        // -ENODEV
+    else if (t->status == USB_TRANSFER_STATUS_CANCELED) status = -104;   // -ECONNRESET
+
+    uint32_t actual_total = 0, errors = 0;
+    size_t dpos = 48, spos = 0, dsc = 48 + data_bytes;
+    for (uint32_t i = 0; i < n; i++) {
+      const usb_isoc_packet_desc_t &pd = t->isoc_packet_desc[i];
+      uint32_t act = std::min<uint32_t>(pd.actual_num_bytes, m->len[i]);
+      int32_t pst = 0;
+      if (pd.status == USB_TRANSFER_STATUS_COMPLETED) pst = 0;
+      else if (pd.status == USB_TRANSFER_STATUS_SKIPPED) { pst = -18; act = 0; errors++; }   // -EXDEV
+      else { pst = -71; act = 0; errors++; }                                               // -EPROTO
+      if (!m->dir_in) act = (pst == 0) ? m->len[i] : 0;
+      if (m->dir_in && act) { memcpy(buf + dpos, t->data_buffer + spos, act); dpos += act; }
+      spos += pd.num_bytes;
+      actual_total += act;
+      put(dsc + 16 * i + 0, m->off[i]);
+      put(dsc + 16 * i + 4, m->len[i]);
+      put(dsc + 16 * i + 8, act);
+      put(dsc + 16 * i + 12, (uint32_t)pst);
+    }
+    // IN packets dropped above shrink the data part: move the descriptors up.
+    size_t real_data = dpos - 48;
+    if (real_data != data_bytes) memmove(buf + 48 + real_data, buf + dsc, 16 * n);
+    sz = 48 + real_data + 16 * n;
+
+    put(0, USBIP_RET_SUBMIT); put(4, m->seqnum);
+    put(20, (uint32_t)status);
+    put(24, actual_total);
+    put(28, 0);            // start_frame
+    put(32, n);            // number_of_packets
+    put(36, errors);       // error_count
+    this->write_bytes_(buf, sz);
+    free(buf);
+
+    s_iso_stat_urbs++;
+    s_iso_stat_err += errors;
+    free(m);
+    iso_release(t);
+  }
+  if (s_iso_stat_urbs && millis() - s_iso_stat_last_ms > 5000) {
+    s_iso_stat_last_ms = millis();
+    ESP_LOGI(TAG, "[AUDIO] iso URBs answered: %lu, packet errors: %lu, underruns: %lu, playback lead %d ms, deferred %u, in flight %d",
+             (unsigned long)s_iso_stat_urbs, (unsigned long)s_iso_stat_err, (unsigned long)s_iso_underruns, s_iso_ahead_ms[s_iso_last_slot], (unsigned)s_iso_def_n[s_iso_last_slot], s_iso_inflight[s_iso_last_slot]);
+  }
+  // Top the lead back up: confirm the oldest deferred URBs (in order).
+  for (int sl = 0; sl < 32; sl++) {
+    while (s_iso_def_n[sl] > 0 && s_iso_ahead_ms[sl] < s_iso_lead_target[sl]) {
+      IsoMeta *d = s_iso_deferred[sl][0];
+      memmove(&s_iso_deferred[sl][0], &s_iso_deferred[sl][1], (s_iso_def_n[sl] - 1) * sizeof(IsoMeta *));
+      s_iso_def_n[sl]--;
+      if (!d->unlinked && d->gen == s_iso_gen && this->client_fd_ >= 0) this->send_iso_ok_(d);
+    }
+  }
+}
+
+// Early "completed" reply for a playback URB that is queued on the USB pipe.
+void USBIPComponent::send_iso_ok_(IsoMeta *m) {
+  const uint32_t n = m->n;
+  size_t sz = 48 + 16 * n;
+  uint8_t buf[48 + 16 * 64];
+  memset(buf, 0, 48);
+  auto put = [&](size_t o, uint32_t v) { uint32_t be = htonl_(v); memcpy(buf + o, &be, 4); };
+  uint32_t total = 0;
+  for (uint32_t i = 0; i < n; i++) {
+    put(48 + 16 * i, m->off[i]); put(52 + 16 * i, m->len[i]);
+    put(56 + 16 * i, m->len[i]); put(60 + 16 * i, 0);
+    total += m->len[i];
+  }
+  put(0, USBIP_RET_SUBMIT); put(4, m->seqnum); put(24, total); put(32, n);
+  this->write_bytes_(buf, sz);
+  m->acked = true;
+  s_iso_last_slot = m->slot;
+  s_iso_ahead_ms[m->slot] += n;
+  s_iso_stat_urbs++;
+}
+
+// Stop in-flight iso transfers on an interface before its alt setting changes
+// (the host library refuses to release an interface with busy endpoints).
+void USBIPComponent::iso_stop_interface_(uint8_t iface_num) {
+  if (!usb_device_hdl || !g_usb_pipes_active) return;
+  for (uint8_t k = 0; k < this->usb_device_.num_endpoints; k++) {
+    const EndpointInfo &e = this->usb_device_.endpoints[k];
+    if (e.iface != iface_num || (e.attributes & 0x03) != 0x01) continue;
+    uint8_t slot = iso_slot(e.address);
+    // Linux has stopped submitting (it unlinks first); in-flight iso URBs finish
+    // on their own within a few 1 ms frames. Wait for them instead of halting
+    // the pipe (halt/flush on a running iso pipe is not safe in the HCD).
+    for (int w = 0; w < 100 && s_iso_inflight[slot] > 0; w++) {
+      vTaskDelay(pdMS_TO_TICKS(2));
+      this->drain_iso_queue_();
+    }
+    if (s_iso_inflight[slot] > 0)
+      ESP_LOGW(TAG, "[AUDIO] ep 0x%02X still has %d iso URBs in flight", e.address, s_iso_inflight[slot]);
+  }
+  this->drain_iso_queue_();
 }
 
 }  // namespace usbip

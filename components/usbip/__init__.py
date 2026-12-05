@@ -7,6 +7,7 @@ DEPENDENCIES = []
 AUTO_LOAD = []
 
 CONF_VBUS_PIN = "vbus_pin"
+CONF_USB_AUDIO = "usb_audio"
 
 usbip_ns = cg.esphome_ns.namespace("usbip")
 USBIPComponent = usbip_ns.class_("USBIPComponent", cg.Component)
@@ -19,6 +20,10 @@ CONFIG_SCHEMA = cv.Schema(
         # pin of a load switch). Lets the firmware power-cycle ("replug") a
         # device that is stuck after a session died mid-transfer.
         cv.Optional(CONF_VBUS_PIN): cv.int_range(min=0, max=48),
+        # Optional (experimental): USB audio devices (DACs, headsets). Gives the
+        # USB controller's periodic FIFO room for audio packets (up to 384 B).
+        # Off by default: the FIFO split is then the stock one.
+        cv.Optional(CONF_USB_AUDIO, default=False): cv.boolean,
     }
 ).extend(cv.COMPONENT_SCHEMA)
 
@@ -30,5 +35,6 @@ async def to_code(config):
     cg.add(var.set_port(config[CONF_PORT]))
     if CONF_VBUS_PIN in config:
         cg.add(var.set_vbus_pin(config[CONF_VBUS_PIN]))
+    cg.add(var.set_usb_audio(config[CONF_USB_AUDIO]))
 
     cg.add_build_flag("-DCONFIG_USB_OTG_SUPPORTED=1")

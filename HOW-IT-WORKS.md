@@ -70,3 +70,27 @@ leaves after protocol overhead. The steps, roughly in order:
 
 Full-speed USB only (12 Mbps, no low-speed mice or keyboards in this build),
 one device and one PC at a time, 2.4 GHz Wi-Fi only.
+
+## USB audio (isochronous transfers)
+
+Audio devices use isochronous URBs: many small packets per URB, each with its own
+16-byte descriptor (offset, length, actual length, status) after the data.
+What the firmware does:
+
+- **Alternate settings.** Audio endpoints only exist in alt setting 1, so a
+  SET_INTERFACE from the PC releases the interface in the ESP-IDF host library
+  and claims it again with the new alt.
+- **FIFO split** (`usb_audio: true`). The stock split gives periodic OUT only
+  128 bytes; a 48 kHz DAC sends up to 384-byte packets. The custom split is
+  non-periodic TX 32 lines, periodic TX 96, RX 72 (200 lines total on the S3).
+- **Replies.** RET_SUBMIT must echo `number_of_packets`, and `actual_length` must
+  equal the sum of the packet lengths, or Linux drops the connection. IN data is
+  sent packed, followed by the descriptors.
+- **Jitter buffer.** For playback, the firmware confirms an URB early while less
+  than 40 ms of audio is queued, so the PC keeps several URBs in flight. Larger
+  values made PipeWire restart the stream, so 40 ms is fixed.
+- **Unlink.** If the PC cancels an URB that's still playing, the firmware
+  answers RET_UNLINK at once and never sends that URB's RET_SUBMIT afterwards.
+- **Stopping.** It waits for in-flight transfers to finish instead of halting
+  the pipe (halting a running iso pipe crashed the board).
+

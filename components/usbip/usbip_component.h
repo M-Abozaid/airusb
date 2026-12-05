@@ -116,6 +116,8 @@ struct EndpointInfo {
   uint8_t attributes{0};
   uint16_t max_packet_size{64};
   uint8_t interval{0};
+  uint8_t iface{0xFF};       // interface number this endpoint belongs to
+  uint8_t alt{0};            // alternate setting this endpoint belongs to
 };
 
 // Stored USB device information
@@ -135,8 +137,8 @@ struct USBDevice {
   uint8_t num_interfaces{0};
   USBIPSpeed speed{USBIP_SPEED_FULL};
 
-  // Interface info (up to 4 interfaces)
-  InterfaceInfo interfaces[4];
+  // Interface info (alt-setting 0 of each interface, up to 8)
+  InterfaceInfo interfaces[8];
 
   // Endpoint info (up to 16 endpoints)
   EndpointInfo endpoints[16];
@@ -160,6 +162,7 @@ class USBIPComponent : public Component {
   void set_port(uint16_t port) { this->port_ = port; }
   // GPIO that switches 5 V on the USB-A port (e.g. a load-switch EN pin). -1 = no switch on this board.
   void set_vbus_pin(int pin) { this->vbus_pin_ = pin; }
+  void set_usb_audio(bool en) { this->usb_audio_ = en; }
 
   // USB Host callbacks
   void on_device_connected(uint8_t dev_addr);
@@ -175,6 +178,7 @@ class USBIPComponent : public Component {
   void disconnect_client_();
   void graceful_disconnect_client_();  // FIN instead of RST — prevents Windows BSOD
   void drain_urb_response_queue_();  // Send completed async Bulk IN responses to Windows
+  void drain_iso_queue_();           // Send completed isochronous (audio) responses
 
   // Protocol handling
   bool handle_devlist_request_();
@@ -197,6 +201,10 @@ class USBIPComponent : public Component {
                                 const uint8_t *out_data);
   bool handle_bulk_transfer_(uint32_t seqnum, uint32_t ep, uint32_t direction,
                              const uint8_t *data, uint32_t length);
+  bool handle_iso_transfer_(uint32_t seqnum, uint32_t ep, uint32_t direction,
+                            uint32_t length, uint32_t num_packets);
+  void iso_stop_interface_(uint8_t iface_num);
+  void send_iso_ok_(struct IsoMeta *m);
 
   // Utility functions
   static uint16_t htons_(uint16_t value);
@@ -210,6 +218,7 @@ class USBIPComponent : public Component {
   // Configuration
   uint16_t port_{3240};
   int vbus_pin_{-1};
+  bool usb_audio_{false};
   uint8_t port_recycle_state_{0};
   uint32_t port_recycle_ms_{0};
 
