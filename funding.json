@@ -1,0 +1,72 @@
+{
+  "$schema": "https://fundingjson.org/schema/v1.1.0.json",
+  "version": "v1.1.0",
+  "entity": {
+    "type": "individual",
+    "role": "owner",
+    "name": "Zed",
+    "email": "aapozaid@gmail.com",
+    "description": "I am the author and maintainer of esp32-c3-adblock and of AirUSB (an ESP32-S3 USB-over-Wi-Fi firmware), both open source and public on GitHub. I am based in Egypt and have had a GitHub account since 2016. Much of the firmware in these projects was written with AI coding assistance (Claude Code).",
+    "webpageUrl": {
+      "url": "https://github.com/M-Abozaid"
+    }
+  },
+  "projects": [
+    {
+      "guid": "airusb",
+      "name": "AirUSB",
+      "description": "Open-source (GPL-3.0) ESPHome firmware that turns a small ESP32-S3 board into a Wi-Fi USB/IP server: plug a USB printer or multifunction printer/scanner into it and a Windows or Linux PC on the same network attaches it as if it were local, using the normal drivers. It speaks the standard USB/IP protocol and advertises itself over mDNS. It is an open alternative to proprietary USB-over-IP software. Throughput per the project: 120-130 KB/s in the first version, 400-700 KB/s now. Released December 2026 (repository created 4 Dec 2026), so the project is new: about 48 stars, 4 forks, no outside issues or pull requests yet. Covered by XDA Developers on 5 Dec 2026.",
+      "webpageUrl": {
+        "url": "https://github.com/M-Abozaid/airusb"
+      },
+      "repositoryUrl": {
+        "url": "https://github.com/M-Abozaid/airusb"
+      },
+      "licenses": [
+        "spdx:GPL-3.0"
+      ],
+      "tags": [
+        "usb-ip",
+        "usbip",
+        "esp32-s3",
+        "esphome",
+        "printer",
+        "scanner",
+        "firmware",
+        "embedded",
+        "wifi",
+        "open-hardware"
+      ]
+    }
+  ],
+  "funding": {
+    "channels": [
+      {
+        "guid": "bank-transfer",
+        "type": "bank",
+        "description": "Bank transfer to the maintainer, an individual in Egypt. Account details are given privately to the fund, not published here."
+      }
+    ],
+    "plans": [
+      {
+        "guid": "floss-fund-year-one",
+        "status": "active",
+        "name": "Maintenance and wider device support, year one",
+        "description": "One year of maintainer time for AirUSB: further throughput and reliability work, support for more printers, scanners and boards, documentation, and handling issues and pull requests from users as they arrive. The money is for the maintainer's time and test hardware.",
+        "amount": 10000,
+        "currency": "USD",
+        "frequency": "yearly",
+        "channels": [
+          "bank-transfer"
+        ]
+      }
+    ],
+    "history": [
+      {
+        "year": 2026,
+        "currency": "USD",
+        "description": "No grants or donations received. The firmware is free and open source. The author also sells a finished, ready-made AirUSB unit (with a Windows app and phone Wi-Fi setup); that product income is not itemised here."
+      }
+    ]
+  }
+}
