@@ -1651,7 +1651,16 @@ void USBIPComponent::loop() {
           bool old_dead = pn == 0 || (pn < 0 && errno != EAGAIN && errno != EWOULDBLOCK);
           uint32_t now_ms = millis();
           uint32_t last_act = this->last_out_ms_.load(std::memory_order_relaxed);
-          bool old_idle = (now_ms - this->client_attached_ms_) >= 5000 &&
+          // Idle takeover only for printer-only devices (class 0x07). Idle is
+          // judged from bulk traffic, so a keyboard/mouse/gamepad (interrupt
+          // endpoints) would always look idle, and yanking a flash drive that
+          // is merely quiet could corrupt its filesystem.
+          bool printer_only = this->usb_device_.num_interfaces > 0;
+          for (uint8_t k = 0; k < this->usb_device_.num_interfaces && k < 8; k++) {
+            if (this->usb_device_.interfaces[k].interface_class != 0x07) printer_only = false;
+          }
+          bool old_idle = printer_only &&
+                          (now_ms - this->client_attached_ms_) >= 5000 &&
                           (last_act == 0 || (now_ms - last_act) >= 5000);
           if (same_ip || old_dead || old_idle) {
             fd_set rf;
