@@ -1,6 +1,6 @@
 # AirUSB
 
-**Make any USB printer or scanner wireless with a ~$5 ESP32-S3 board.**
+**Make your USB devices wireless with a ~$5 ESP32-S3 board.**
 
 ![ESP32-S3](https://img.shields.io/badge/ESP32--S3-supported-blue)
 ![ESPHome](https://img.shields.io/badge/ESPHome-2026.3%2B-green)
@@ -8,8 +8,25 @@
 ![License](https://img.shields.io/badge/license-GPL--3.0-lightgrey)
 ![Status](https://img.shields.io/badge/audio%20%26%20low--speed-experimental-yellow)
 
+Printers, scanners, label printers, USB audio and more: plug the device into the board and use it from any PC on your Wi-Fi with its normal drivers.
+
+**USB speeds:** USB 1.1 Full-Speed (12 Mbit/s) and USB 2.0 devices running at full speed, plus USB 1.0 Low-Speed (1.5 Mbit/s) HID devices through the bit-banged host. No High-Speed (480 Mbit/s): the ESP32-S3 has a full-speed USB controller.
+
+## Tested devices
+
+| Device | Type | Status |
+|---|---|---|
+| Epson L3210 | Ink-tank printer + scanner | ✅ print and scan |
+| Xprinter XP-420B | Thermal label printer | ✅ |
+| USB audio DAC (001f:0b21) | USB sound card | ✅ playback (experimental) |
+| USB headset | Audio | ✅ playback (experimental) |
+| Generic HID UPS | Low-Speed HID | ✅ via `ls_usb_hid` (experimental) |
+| Logitech M105 mouse | Low-Speed HID | ✅ enumerates via `ls_usb_hid` |
+
+Most USB printers and scanners should work: the board forwards raw USB, so the PC's own driver does the work. Tested something else? Open an issue and we'll add it.
+
 AirUSB is open-source ESPHome firmware that turns an ESP32-S3 into a Wi-Fi
-USB/IP server. Plug a USB printer or scanner into the board; a Windows or
+USB/IP server. Plug a USB device into the board; a Windows or
 Linux PC on the same network attaches it as if it were plugged in locally, with
 the manufacturer's normal drivers.
 
