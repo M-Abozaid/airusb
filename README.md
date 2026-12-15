@@ -1,13 +1,43 @@
 # AirUSB
 
-ESPHome firmware that turns an ESP32-S3 board into a Wi-Fi USB/IP server.
-Plug one USB printer (or multifunction printer/scanner) into the board, and a
-Windows or Linux PC on the same network attaches it as if it were plugged in
-locally. The PC uses its normal printer and scanner drivers, so printing and
-scanning both work.
+**Make any USB printer or scanner wireless with a ~$5 ESP32-S3 board.**
 
-The firmware speaks the standard USB/IP protocol on TCP port 3240, and
-advertises itself over mDNS as `_usbip._tcp`.
+![ESP32-S3](https://img.shields.io/badge/ESP32--S3-supported-blue)
+![ESPHome](https://img.shields.io/badge/ESPHome-2026.3%2B-green)
+![USB/IP](https://img.shields.io/badge/protocol-USB%2FIP-orange)
+![License](https://img.shields.io/badge/license-GPL--3.0-lightgrey)
+![Status](https://img.shields.io/badge/audio%20%26%20low--speed-experimental-yellow)
+
+AirUSB is open-source ESPHome firmware that turns an ESP32-S3 into a Wi-Fi
+USB/IP server. Plug a USB printer or scanner into the board; a Windows or
+Linux PC on the same network attaches it as if it were plugged in locally, with
+the manufacturer's normal drivers.
+
+## Features
+
+- 🖨️ **Printers and scanners over Wi-Fi**: print and scan with the stock drivers (CUPS/SANE on Linux, vendor drivers on Windows). No custom driver, no print server software.
+- ⚡ **Fast for a $5 chip**: 400-700 KB/s on a good 2.4 GHz link (see below).
+- 🔊 **USB audio over Wi-Fi** (*experimental*): isochronous transfers; tested with a USB DAC, speakers and headsets use the same path.
+- 🐁 **Low-Speed USB host for HID devices such as UPS units** (*experimental*): a bit-banged driver in [`components/ls_usb_hid`](components/ls_usb_hid).
+- 📡 **Discovery**: advertises itself over mDNS as `_usbip._tcp`; standard USB/IP on TCP 3240.
+- 🔄 **Over-the-air updates** through ESPHome OTA after the first flash.
+- 🛡️ **Self-healing**: stall recovery, stale-session takeover, optional VBUS power-cycle for a wedged device.
+
+## What makes it different
+
+- **Cheap, small and standard.** One ESP32-S3 board and a USB-A socket. It speaks plain USB/IP, so the PC side is the stock Linux `usbip` or [usbip-win2](https://github.com/vadimgrn/usbip-win2); nothing proprietary is required.
+- **Throughput that was worked on.** The first working version (April 2026) printed at 120-130 KB/s. Single-submit URBs, a task pipeline, asynchronous bulk IN, a pre-allocated DMA transfer pool and Wi-Fi/TCP tuning brought it to 400-700 KB/s, close to what full-speed USB (12 Mbit/s) leaves after protocol overhead. The ESP32-S3 is a full-speed host; it has no high-speed USB. The steps and measurements are in [HOW-IT-WORKS.md](HOW-IT-WORKS.md).
+- **Isochronous audio (experimental).** Besides bulk and control transfers, the firmware can forward isochronous endpoints, so a USB DAC can play from a PC over Wi-Fi (speakers and headsets use the same mechanism but are less tested). Playback from Linux (PipeWire) is tested; microphones and Windows are not. See [USB audio](#usb-audio-experimental).
+- **Low-Speed devices via a bit-banged host (experimental).** The S3's USB controller is full-speed only. [`ls_usb_hid`](components/ls_usb_hid/README.md) drives two GPIOs directly to enumerate Low-Speed HID devices such as UPS units. It is a separate component, not part of the USB/IP firmware.
+- **Honest about limits.** One device, one PC at a time, 2.4 GHz only, no encryption. See [Limitations](#limitations).
+
+## Timeline
+
+Started April 2026: first wireless print on April 6, 2026 at 120-130 KB/s. This public repository begins on December 4, 2026 with a squashed history of that work.
+
+## Also in the ready-made AirUSB (not in this repository)
+
+The commercial AirUSB device, built on this firmware, adds things that are not part of this open-source tree: **captive-portal Wi-Fi setup** from a phone (no reflashing to change networks), **Epson phone printing** (the Epson mobile print apps need an SNMP handshake that the device answers), and a one-click Windows app. See [airusb.app](https://airusb.app). The open-source firmware here uses plain ESPHome Wi-Fi configuration.
 
 ## Hardware
 
@@ -109,14 +139,25 @@ scanners keep the stock FIFO split.
 - A Wi-Fi stall longer than about 40 ms can still cause a short dropout.
 - Audio is sensitive to Wi-Fi quality: a good 2.4 GHz signal helps.
 
+## Low-Speed HID host (experimental)
+
+[`components/ls_usb_hid`](components/ls_usb_hid/README.md) is a bit-banged
+Low-Speed USB host (GPIO19/20, no USB PHY) that can read HID devices such as
+UPS units. A ready-to-build example is in
+[`examples/esphome-hid-poll`](examples/esphome-hid-poll). It is not wired into
+`airusb.yaml`, because it takes over the same pins as the USB/IP firmware and
+disables interrupts during packets.
+
 ## Limitations
 
 - **One device, one PC at a time.** There's a single USB port and no hub
   support. When a second PC tries to attach while the device is in use, it's
   refused. A new attach from the same PC, or after the old session has died,
   takes over the stale session.
-- **No low-speed devices** (most mice, keyboards and UPSes). Full-speed USB
-  devices only. Printers, scanners and flash drives are full-speed.
+- **No low-speed devices through USB/IP** (most mice, keyboards and UPSes). The
+  USB/IP server handles full-speed devices only; printers, scanners and flash
+  drives are full-speed. For Low-Speed HID devices see the experimental
+  [`ls_usb_hid`](components/ls_usb_hid/README.md) component.
 - **2.4 GHz Wi-Fi only** (an ESP32-S3 limitation). Expect up to about
   400 KB/s, depending on signal and congestion.
 - USB/IP has no authentication or encryption. Use it only on a network you
