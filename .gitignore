@@ -2,4 +2,8 @@
 /.esphome/
 # Your Wi-Fi credentials / keys — never commit
 /secrets.yaml
+*.pem
+*.key
+raop_key.h
+*.bin
 __pycache__/

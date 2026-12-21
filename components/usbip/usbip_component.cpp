@@ -1,4 +1,10 @@
 #include "usbip_component.h"
+#ifdef USE_USBIP_AIRPRINT
+#include "airprint.h"
+#endif
+#ifdef USE_USBIP_AIRPLAY
+#include "airplay.h"
+#endif
 #include "esphome/core/log.h"
 #include "esphome/core/hal.h"
 
@@ -1306,6 +1312,10 @@ void USBIPComponent::setup() {
   ESP_LOGW(TAG, "=== BOOT RESOURCES: DMA free=%lu largest=%lu heap=%lu ===",
            (unsigned long)dma_free, (unsigned long)dma_largest, (unsigned long)heap_free);
 
+#ifdef USE_USBIP_AIRPLAY
+  airplay::Manager::get().enable(this->airplay_name_);
+#endif
+
   // Initialize queues, semaphores, USB tasks and DMA buffers.
   // MUST run in setup() so USB gets first dibs on DMA memory.
   // If deferred to loop(), WiFi grabs DMA first → scanner stall.
@@ -1577,6 +1587,10 @@ void USBIPComponent::loop() {
   }
 
 
+#ifdef USE_USBIP_AIRPLAY
+  airplay::Manager::get().loop();
+#endif
+
   // USB executor task signals a hard error (printer disconnected mid-transfer)
   LOOP_BC();
   if (g_force_disconnect) {
@@ -1838,6 +1852,13 @@ void USBIPComponent::on_device_connected(uint8_t dev_addr) {
     return;
   }
 
+#ifdef USE_USBIP_AIRPRINT
+  airprint::Service::get().device_added(usb_client_hdl, usb_device_hdl, this->usb_device_);
+#endif
+#ifdef USE_USBIP_AIRPLAY
+  airplay::Manager::get().device_added(usb_client_hdl, usb_device_hdl, this->usb_device_.config_descriptor.data(),
+                                       this->usb_device_.config_descriptor.size());
+#endif
   this->usb_device_.enumerated = true;
   ESP_LOGI(TAG, "Device enumerated: VID=%04X PID=%04X Class=%02X",
            this->usb_device_.vid, this->usb_device_.pid, this->usb_device_.device_class);
@@ -1849,6 +1870,12 @@ void USBIPComponent::on_device_connected(uint8_t dev_addr) {
 
 void USBIPComponent::on_device_disconnected(uint8_t dev_addr) {
   ESP_LOGI(TAG, "USB device disconnected");
+#ifdef USE_USBIP_AIRPRINT
+  airprint::Service::get().device_removed();
+#endif
+#ifdef USE_USBIP_AIRPLAY
+  airplay::Manager::get().device_removed();   // stops AirPlay before the device handle closes
+#endif
   iso_free_all();   // idle audio transfers; in-flight ones come back via the queue
 
   // Flush pipeline queue before closing device to avoid use-after-free
@@ -2249,6 +2276,12 @@ void USBIPComponent::init_printer_device_() {
 void USBIPComponent::dump_config() {
   ESP_LOGCONFIG(TAG, "USB/IP Component:");
   ESP_LOGCONFIG(TAG, "  Port: %d", this->port_);
+#ifdef USE_USBIP_AIRPRINT
+  ESP_LOGCONFIG(TAG, "  AirPrint: Epson ESC/P-R, A4");
+#endif
+#ifdef USE_USBIP_AIRPLAY
+  ESP_LOGCONFIG(TAG, "  AirPlay receiver: %s", "enabled");
+#endif
   ESP_LOGCONFIG(TAG, "  USB Host initialized: %s", this->usb_host_initialized_ ? "yes" : "no");
   if (this->usb_device_.connected) {
     ESP_LOGCONFIG(TAG, "  USB Device: VID=%04X PID=%04X Class=%02X",
@@ -2458,9 +2491,20 @@ bool USBIPComponent::handle_import_request_() {
 
   bool has_device = this->usb_device_.connected && this->usb_device_.enumerated;
   bool success = has_device && (strcmp(busid, "1-1") == 0);
+#ifdef USE_USBIP_AIRPRINT
+  if (success && !airprint::Service::get().claim_usbip()) {
+    ESP_LOGW(TAG, "AirPrint is using the printer");
+    success = false;
+  }
+#endif
 
   ESP_LOGD(TAG, "Import: has_device=%d, busid_match=%d, success=%d",
            has_device, strcmp(busid, "1-1") == 0, success);
+
+  // USB/IP has priority over AirPlay: release the speaker before the client talks to it.
+#ifdef USE_USBIP_AIRPLAY
+  if (success) airplay::Manager::get().usbip_attach();
+#endif
 
   this->send_import_response_(success);
 
@@ -3803,6 +3847,9 @@ void USBIPComponent::graceful_disconnect_client_() {
     this->client_fd_ = -1;
     ESP_LOGI(TAG, "TCP client gracefully disconnected (FIN)");
   }
+#if defined(USE_USBIP_AIRPLAY) || defined(USE_USBIP_AIRPRINT)
+  if (this->client_state_ != CLIENT_STATE_ATTACHED) return;
+#endif
   this->client_state_ = CLIENT_STATE_IDLE;
   g_job_active = false;
   g_job_bytes_out = 0;
@@ -3815,6 +3862,12 @@ void USBIPComponent::graceful_disconnect_client_() {
       if (item.data) free(item.data);
     }
   }
+#ifdef USE_USBIP_AIRPRINT
+  airprint::Service::get().release_usbip();
+#endif
+#ifdef USE_USBIP_AIRPLAY
+  airplay::Manager::get().usbip_detach();
+#endif
 }
 
 void USBIPComponent::disconnect_client_() {
@@ -3826,6 +3879,11 @@ void USBIPComponent::disconnect_client_() {
     close(this->client_fd_);
     this->client_fd_ = -1;
   }
+#if defined(USE_USBIP_AIRPLAY) || defined(USE_USBIP_AIRPRINT)
+  // Device-list queries and rejected imports never took the USB port.
+  // Flushing endpoints here would interrupt a local print or audio stream.
+  if (this->client_state_ != CLIENT_STATE_ATTACHED) return;
+#endif
   this->client_state_ = CLIENT_STATE_IDLE;
   s_iso_gen++;   // audio URBs still in flight belong to the old session: drop their replies
 
@@ -3949,6 +4007,12 @@ void USBIPComponent::disconnect_client_() {
   }
   g_session_dirty = false;
 
+#ifdef USE_USBIP_AIRPRINT
+  airprint::Service::get().release_usbip();
+#endif
+#ifdef USE_USBIP_AIRPLAY
+  airplay::Manager::get().usbip_detach();
+#endif
   ESP_LOGI(TAG, "Client disconnected");
 }
 

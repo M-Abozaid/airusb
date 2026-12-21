@@ -1,0 +1,14 @@
+# Both experimental services in one image. Plug in one device at a time.
+# For iPhone playback configure the receiver in airusb-airplay.yaml.
+packages:
+  base: !include airusb-airplay.yaml
+
+esphome:
+  name: airusb-apple
+
+logger:
+  baud_rate: 0
+  level: INFO
+
+usbip:
+  airprint: true

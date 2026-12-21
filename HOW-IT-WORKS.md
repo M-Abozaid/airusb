@@ -94,3 +94,44 @@ What the firmware does:
 - **Stopping.** It waits for in-flight transfers to finish instead of halting
   the pipe (halting a running iso pipe crashed the board).
 
+
+## Direct printing with AirPrint
+
+The AirPrint build reads the IEEE 1284 ID from the Epson printer interface
+at enumeration. When the ID reports ESCPR1 and that interface has a bulk OUT
+endpoint, AirUSB advertises `_ipp._tcp` and its `_universal` subtype. The
+endpoint check matters for combined printers and scanners.
+
+1. The client queries `ipp://<hostname>.local:631/ipp/print`. The IPP reply
+   describes A4 media, printable margins, color spaces and resolutions.
+2. The sender rasterizes its page and submits a Print-Job or a Create-Job
+   followed by Send-Document. The HTTP reader handles chunked uploads and
+   fixed lengths. It buffers the compressed document in PSRAM.
+3. The worker checks every raster row before touching USB. A second pass
+   crops the margins, scales the page to 360 dpi, expands grayscale to RGB
+   and skips white rows. It selects compressed or raw ESC/P-R data per row
+   and sends it in blocks of up to 4096 bytes.
+4. The IPP task handles status queries while the worker is printing. The job
+   completes after the last USB write. A failed transfer aborts it. A device
+   generation number prevents a stale job from continuing on a new printer.
+
+USB/IP imports and the printer worker claim the same port. Checking the
+device list takes no ownership and leaves any active transfers alone.
+
+## Direct audio with AirPlay 1
+
+A compatible Audio Class 1 playback interface enables the RAOP service
+(`_raop._tcp`, TCP 5000). The sender negotiates audio over RTSP and sends
+RTP packets over UDP. The receiver advertises clear audio by default.
+Configuring a local receiver PEM also enables the RSA handshake and AES
+audio. The assembler embeds the PEM only in builds that select it.
+
+The receiver reorders packets, requests retransmission of missing packets
+and decodes Apple Lossless or L16 to 44.1 kHz stereo PCM. It buffers 500 ms
+before starting playback. Its 256 KiB ring in PSRAM allows for Wi-Fi jitter.
+The USB callback feeds ten 1 ms packets at a time. For a 48 kHz-only device,
+the converter maps 441 stereo frames to 480 per block.
+
+The receiver makes small clock drift corrections based on buffer fill.
+It has no synchronized multi-room clock. A USB/IP import stops the receiver
+and returns the speaker to its idle interface before handing it to the PC.

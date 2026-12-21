@@ -12,6 +12,8 @@ Printers, scanners, label printers, USB audio and more: plug the device into the
 
 **USB speeds:** USB 1.1 Full-Speed (12 Mbit/s) and USB 2.0 devices running at full speed, plus USB 1.0 Low-Speed (1.5 Mbit/s) HID devices through the bit-banged host. No High-Speed (480 Mbit/s): the ESP32-S3 has a full-speed USB controller.
 
+The board can also run [AirPrint and AirPlay 1 audio](#airprint-and-airplay-experimental) directly. Both are experimental and opt-in. Native iPhone audio requires a compatible local receiver key.
+
 ## Tested devices
 
 | Device | Type | Status |
@@ -54,7 +56,7 @@ Started April 2026: first wireless print on April 6, 2026 at 120-130 KB/s. This 
 
 ## Also in the ready-made AirUSB (not in this repository)
 
-The commercial AirUSB device, built on this firmware, adds things that are not part of this open-source tree: **captive-portal Wi-Fi setup** from a phone (no reflashing to change networks), **Epson phone printing** (the Epson mobile print apps need an SNMP handshake that the device answers), and a one-click Windows app. See [airusb.app](https://airusb.app). The open-source firmware here uses plain ESPHome Wi-Fi configuration.
+The commercial AirUSB device, built on this firmware, adds things that are not part of this open-source tree: **captive-portal Wi-Fi setup** from a phone (no reflashing to change networks), **Epson app support** (the Epson mobile apps use a separate SNMP handshake), and a one-click Windows app. See [airusb.app](https://airusb.app). The open-source firmware here uses plain ESPHome Wi-Fi configuration.
 
 ## Hardware
 
@@ -109,6 +111,78 @@ configuration uses QIO flash at 80 MHz, which needs a new bootloader.
 When the board is online, it appears as `airusb-XXXXXX.local`, where XXXXXX is
 the end of its MAC address. Open `http://airusb-XXXXXX.local/` for the
 ESPHome status page (uptime, Wi-Fi signal, restart, USB port power).
+
+## AirPrint and AirPlay (experimental)
+
+These optional builds run the receiver directly on the ESP32-S3. Use an
+N16R8 board with 8 MB of PSRAM and a trusted local network with multicast
+discovery enabled. Prepare `secrets.yaml` as in [Build and flash](#build-and-flash),
+then use the desired profile in place of `airusb.yaml`.
+
+| Profile | What to plug in | What to expect |
+|---|---|---|
+| [airusb-airprint.yaml](airusb-airprint.yaml) | Epson ESC/P-R USB printer | A4 printing through the system print dialog |
+| [airusb-airplay.yaml](airusb-airplay.yaml) | USB Audio Class 1 speaker or DAC | AirPlay 1 audio with the receiver requirements below |
+| [airusb-apple.yaml](airusb-apple.yaml) | Either device, one at a time | The board advertises the service for the attached device |
+
+The standard and SuperMini profiles leave both services out. USB/IP stays
+available in all three optional builds. Detach a PC using the printer before
+printing with AirPrint. An active print job blocks new USB/IP imports until the job finishes. Importing a speaker stops local playback. The receiver
+returns about three seconds after the PC detaches.
+
+### AirPrint
+
+With the printer attached, choose the Epson entry in the Mac or iOS print
+dialog and select A4 plain paper. A Mac printed successfully on an Epson
+L3210 in the bench test. Other Epson models with `ESCPR1` in their USB device
+ID are candidates. The board checks that ID before advertising a printer.
+
+- Supports one-sided A4 in color or grayscale, 300 or 360 dpi, with 3 mm margins.
+- Accepts one Apple Raster (`image/urf`) document per job, up to 6 MiB of
+  compressed data and 200 pages. Only one job is active at a time.
+- The sender renders PDFs and images. The board converts Apple Raster to
+  ESC/P-R. A completed job means the USB printer accepted the data.
+- Use USB/IP with the manufacturer's driver for scanning or other paper sizes.
+
+### AirPlay 1 audio
+
+**iPhone playback requires a compatible receiver key.** The examples build
+without a key and accept only senders that support clear RAOP audio. For
+native Apple senders, configure an authorized, compatible 2048-bit RSA
+receiver PEM in `airusb-airplay.yaml`. The combined profile inherits it.
+
+```yaml
+usbip:
+  airplay:
+    name: "Kitchen speaker"
+    key_file: airplay-receiver.pem
+```
+
+Keep the unencrypted PEM local. The build embeds it in the firmware, so
+keep the resulting images private too. A random test key works only with a
+matching test sender. This repository ships no receiver key.
+
+Connect a stereo USB Audio Class 1 device supporting 16-bit PCM at 44.1 or
+48 kHz. Select the configured speaker in the sender's audio output menu.
+An iPhone played through a 48 kHz-only AB13X USB adapter in the keyed bench
+test. The receiver handles Apple Lossless and L16 stereo at 44.1 kHz,
+including conversion to 48 kHz for the USB output. AirPlay 2, video,
+multi-room sync, microphones and USB hubs are outside this receiver's scope.
+
+### Local tests
+
+Run `sh tests/host/run.sh` on Linux with GCC/G++, Python 3, NumPy,
+cryptography, ffmpeg, OpenSSL and mbedTLS development headers. CUPS
+`ipptool` adds interoperability checks when installed. The tests use
+loopback, generated documents and a temporary key pair. No board, printer
+or Apple account is required.
+
+The print tests inspect Epson output, including every pixel of the colored
+test bands. The audio tests compare samples from encrypted Apple Lossless
+and L16 streams, exercise the 48 kHz converter and simulate packet loss,
+reordering and a 350 ms delivery pause.
+The physical bench tests used separate print and audio builds. The combined
+profile builds on ESPHome 2026.3.2. The host tests exercise its services individually.
 
 ## Use it from Windows (usbip-win2)
 
@@ -177,8 +251,8 @@ disables interrupts during packets.
   [`ls_usb_hid`](components/ls_usb_hid/README.md) component.
 - **2.4 GHz Wi-Fi only** (an ESP32-S3 limitation). Expect up to about
   400 KB/s, depending on signal and congestion.
-- USB/IP has no authentication or encryption. Use it only on a network you
-  trust.
+- Use only on a trusted LAN. USB/IP and IPP have no authentication or
+  encryption. The audio receiver has no pairing or sender access controls.
 
 ## How it works
 
@@ -187,11 +261,17 @@ See [HOW-IT-WORKS.md](HOW-IT-WORKS.md): the architecture, the speed work, and wh
 ## Don't want to build one?
 
 AirUSB is also sold ready-made: a small case with phone-based Wi-Fi setup
-(no reflashing to change networks), a one-click Windows app, Epson phone
-printing and more. See [airusb.app](https://airusb.app).
+(no reflashing to change networks), a one-click Windows app, Epson mobile
+app support and more. See [airusb.app](https://airusb.app).
 
 ## License
 
 GPL-3.0. See [LICENSE](LICENSE).
 
 Based on [tiehfood/esphome-usbip-printer](https://github.com/tiehfood/esphome-usbip-printer) (GPL-3.0). Thanks to its author for the starting point.
+
+The optional AirPlay receiver uses Apple's [ALAC decoder](components/usbip/ALAC-README.txt)
+under [Apache 2.0](components/usbip/LICENSE-ALAC-Apache-2.0.txt). Its protocol
+implementation draws on the MIT-licensed work of Philippe and James Laird
+in squeezelite-esp32, libraop and HairTunes. See the
+[RAOP notices](components/usbip/LICENSE-RAOP-MIT.txt).

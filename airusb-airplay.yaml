@@ -1,0 +1,22 @@
+# AirPlay 1 audio to a directly attached USB Audio Class 1 speaker.
+# Clear RAOP audio by default. For iPhone playback supply an authorized
+# compatible receiver PEM locally and uncomment key_file below. See README.md.
+packages:
+  base: !include airusb.yaml
+
+esphome:
+  name: airusb-airplay
+
+esp32:
+  framework:
+    sdkconfig_options:
+      CONFIG_LWIP_UDP_RECVMBOX_SIZE: "64"
+      CONFIG_LWIP_MAX_SOCKETS: "16"
+
+wifi:
+  power_save_mode: none
+
+usbip:
+  airplay:
+    name: "AirUSB"
+    # key_file: airplay-receiver.pem

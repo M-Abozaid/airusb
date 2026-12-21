@@ -1,9 +1,11 @@
 #pragma once
 
+#include "esphome/core/defines.h"
 #include "esphome/core/component.h"
 #include "esphome/core/hal.h"
 #include <atomic>
 #include <cstdint>
+#include <string>
 #include <vector>
 #include <functional>
 
@@ -165,6 +167,9 @@ class USBIPComponent : public Component {
   // GPIO that switches 5 V on the USB-A port (e.g. a load-switch EN pin). -1 = no switch on this board.
   void set_vbus_pin(int pin) { this->vbus_pin_ = pin; }
   void set_usb_audio(bool en) { this->usb_audio_ = en; }
+#ifdef USE_USBIP_AIRPLAY
+  void set_airplay(const std::string &name) { this->airplay_name_ = name; }
+#endif
 
   /// Returns true if bulk OUT or IN data was transferred within the last window_ms milliseconds.
   bool is_printing(uint32_t window_ms = 250) const {
@@ -230,6 +235,9 @@ class USBIPComponent : public Component {
   uint16_t port_{3240};
   int vbus_pin_{-1};
   bool usb_audio_{false};
+#ifdef USE_USBIP_AIRPLAY
+  std::string airplay_name_;
+#endif
   uint8_t port_recycle_state_{0};
   uint32_t port_recycle_ms_{0};
 

@@ -1,0 +1,22 @@
+# AirPrint for supported Epson ESC/P-R USB printers. A4, 8 MB PSRAM.
+packages:
+  base: !include airusb.yaml
+
+esphome:
+  name: airusb-airprint
+
+esp32:
+  framework:
+    sdkconfig_options:
+      # Mac and iPhone clients open several connections before sending the job.
+      CONFIG_LWIP_MAX_SOCKETS: "16"
+
+logger:
+  baud_rate: 0
+  level: INFO
+
+wifi:
+  power_save_mode: none
+
+usbip:
+  airprint: true
