@@ -127,8 +127,9 @@ then use the desired profile in place of `airusb.yaml`.
 
 The standard and SuperMini profiles leave both services out. USB/IP stays
 available in all three optional builds. Detach a PC using the printer before
-printing with AirPrint. An active print job blocks new USB/IP imports until the job finishes. Importing a speaker stops local playback. The receiver
-returns about three seconds after the PC detaches.
+printing with AirPrint. An active print job blocks new USB/IP imports until
+the job finishes. [Importing a speaker on Linux](#use-it-from-linux) pauses
+AirPlay. The receiver returns about three seconds after the PC detaches.
 
 ### AirPrint
 
@@ -177,6 +178,8 @@ cryptography, ffmpeg, OpenSSL and mbedTLS development headers. CUPS
 loopback, generated documents and a temporary key pair. No board, printer
 or Apple account is required.
 
+The Linux connector tests simulate Bonjour discovery, audio selection and
+repeat connections without loading a driver or changing any USB bindings.
 The print tests inspect Epson output, including every pixel of the colored
 test bands. The audio tests compare samples from encrypted Apple Lossless
 and L16 streams, exercise the 48 kHz converter and simulate packet loss,
@@ -197,13 +200,43 @@ profile builds on ESPHome 2026.3.2. The host tests exercise its services individ
 
 ## Use it from Linux
 
+The [Linux connector](scripts/usbip-connect.sh) finds AirUSB boards via
+Bonjour on the local network. It needs Python 3.9+, the Linux USB/IP tools
+and `avahi-browse` from `avahi-utils` or `avahi-tools`. Run these commands
+from the repository root. Listing devices works without admin access.
+
+```sh
+./scripts/usbip-connect.sh --list
+sudo ./scripts/usbip-connect.sh --audio-only
+```
+
+On an AirPlay build, the second command hands the USB speaker to the PC.
+Select the **USB audio** output in Linux sound settings. A DAC may appear
+under its USB product name, such as **WJK USB Audio** for the tested AB13X.
+To return it to AirPlay, find the speaker's port with `sudo usbip port`
+and use `sudo usbip detach -p PORT` with that port number.
+
+| Connector option | Devices to attach |
+|---|---|
+| No option | All available AirUSB devices, including speakers |
+| `--audio-only` | Only USB audio devices |
+| `--keep-airplay` | Skip audio devices, useful for print and scan workflows |
+| `--host 192.0.2.10` | One board by IPv4 address, bypassing Bonjour. Replace the example address with your board's IP. |
+
+The helper uses the stock USB/IP port 3240 and bus ID `1-1`. It skips devices
+already attached to this PC. Use it on a trusted LAN. An active AirPlay
+speaker advertises both `_usbip._tcp` and `_raop._tcp`. Listing that speaker
+leaves playback running.
+
+### Manual attachment
+
+You can also use the stock client. Substitute the actual hostname of your board.
+
 ```sh
 sudo modprobe vhci-hcd
 usbip list -r airusb-XXXXXX.local
 sudo usbip attach -r airusb-XXXXXX.local -b 1-1
-# ... print / scan with CUPS and SANE as usual ...
-sudo usbip port              # show the attached port
-sudo usbip detach -p 0
+sudo usbip port
 ```
 
 The `usbip` tool is in `linux-tools` / `usbip` / `usbip-utils`, depending on
@@ -223,9 +256,9 @@ This gives the USB controller's periodic FIFO room for audio packets (up to
 384 bytes, i.e. 48 kHz stereo 24-bit). It's off by default, so printers and
 scanners keep the stock FIFO split.
 
-- Tested: playback through a USB DAC from Linux (PipeWire), no PC-side
-  changes needed. The firmware keeps about 40 ms of audio queued to ride out
-  Wi-Fi hiccups.
+- Linux PipeWire playback was tested with a USB DAC, including a 48 kHz
+  stereo AB13X on a board running the AirPlay build. The firmware keeps
+  about 40 ms of audio queued to ride out Wi-Fi hiccups.
 - Not tested yet: microphones (audio in), Windows (usbip-win2).
 - A Wi-Fi stall longer than about 40 ms can still cause a short dropout.
 - Audio is sensitive to Wi-Fi quality: a good 2.4 GHz signal helps.

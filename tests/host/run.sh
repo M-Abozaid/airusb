@@ -17,6 +17,9 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 
+echo "== Linux USB/IP discovery and speaker selection (offline)"
+python3 -B "$T/test_usbip_connect.py"
+
 echo "== AirPrint, IPP and ESC/P-R on loopback"
 g++ -std=c++17 -O1 -Wall -Wextra -Werror -I "$C" "$T/airprint_host.cpp" \
     "$C/airprint_http.cpp" "$C/airprint_ipp.cpp" "$C/airprint_raster.cpp" -o "$out/airprint_host"
