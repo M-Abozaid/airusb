@@ -5,7 +5,7 @@ from esphome.core import CORE
 from esphome.components.esp32 import add_idf_component, idf_version
 
 CODEOWNERS = []
-DEPENDENCIES = [esp32]
+DEPENDENCIES = ["esp32"]
 
 CONF_VBUS_PIN = "vbus_pin"
 CONF_USB_AUDIO = "usb_audio"
