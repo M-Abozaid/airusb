@@ -2,9 +2,10 @@ import esphome.codegen as cg
 import esphome.config_validation as cv
 from esphome.const import CONF_ID, CONF_NAME, CONF_PORT
 from esphome.core import CORE
+from esphome.components.esp32 import add_idf_component, idf_version
 
 CODEOWNERS = []
-DEPENDENCIES = []
+DEPENDENCIES = ["esp32"]
 
 CONF_VBUS_PIN = "vbus_pin"
 CONF_USB_AUDIO = "usb_audio"
@@ -89,6 +90,8 @@ async def to_code(config):
     cg.add(var.set_port(config[CONF_PORT]))
     if CONF_VBUS_PIN in config:
         cg.add(var.set_vbus_pin(config[CONF_VBUS_PIN]))
+    if idf_version() >= cv.Version(6, 0, 0):
+        add_idf_component(name="espressif/usb", ref="1.6.1")
     airplay = config[CONF_AIRPLAY]
     cg.add(var.set_usb_audio(config[CONF_USB_AUDIO] or bool(airplay)))
     if airplay:
